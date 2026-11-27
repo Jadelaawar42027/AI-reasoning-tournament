@@ -10,12 +10,14 @@ Andres Befeler, Jose Miguel Reyes, Nicolas Gonzalez, Hernan Chacon, Jad El Aawar
 |---|---|---|
 | Road Trip | Uniform-cost search; A* with straight-line (Haversine) heuristic and blocked cities; nearest neighbour; 2-opt hill climbing with random restarts; cheapest insertion | roadtrip_agent.py: ucs, astar, distance_table, nearest_neighbour, local_search, stitch, insertion_route, solve |
 | Chess | Minimax and alpha-beta (required versions); iterative-deepening negamax alpha-beta with principal variation search and aspiration windows; quiescence search with static exchange evaluation (SEE); transposition table; null-move, futility and reverse-futility pruning; late-move reductions; check extension; MVV-LVA, killer and history move ordering; tapered piece-square evaluation with weights learned by Texel tuning | chess_agent.py: evaluate, minimax, alphabeta, _static_eval, _pawn_king_terms, Searcher.search, Searcher.qsearch, Searcher.see, Searcher.order, Searcher.choose, act |
-| Battleship | [FILL] | battleship_agent.py |
+| Battleship | Constraint satisfaction for ship placement (MRV + forward checking + backtracking); belief filter over each enemy ship's position (prediction with the transition model, update from hits, misses and sunk ships); Bayes' rule for noisy sonar; hunt/target shooting; random movement of undamaged ships | battleship_agent.py: consistent_placements, forward_check_ships, choose_placement, predict_ship_belief, predict_beliefs, update_shot, sonar_posterior, update_sonar, update_beliefs, target_scores, choose_attack, choose_sonar, choose_movement, act |
 | Catan | Rule-based baseline (heuristic); action_value (expected production from dice probabilities); planning with preconditions and effects; tabular Q-learning over a state abstraction | catan_agent.py: heuristic_policy, action_value, advanced_policy, state_features, q_key, q_value, q_update, q_policy; training in train_q.py, evaluation in eval_q.py |
 
 ## Training
 
 **Road Trip.** No training and no learned values: the map is fully known and deterministic, so everything is computed during each match (the map and A* distance table in about 0.04 s, then 2-opt with random restarts). The only hand-set value is the 90% time margin, checked by testing versions against each other.
+
+**Battleship.** No training and no learned values. The agent's beliefs are rebuilt during each game from its own shots and sonar readings. The constants (the 4% chance that a given enemy ship moved on a turn, the sonar thresholds and the 50% chance of moving one of our ships) are hand-set.
 
 **Catan.** To train the Q-table we used a file called train_q.py that played 5000 matches against our other versions of agents. Every time the agent needed to choose between action, it looked at the state_features, and how many points it did. At the beginning of choosing randomly 20% of the time, and it decreased until a 2% random, to explore option, and not always exploit. At the end of each match it is called q_update for all the decisions. The reward was the points that got until the next decision, and +1 if win or -1 is loose. After 2 minutes of training with 5000 matches, the Q-table had 1185 notes learned, and we changed the Q = {} for the one with the learned values, so that there is no necessity of using train_q.py.
 
@@ -27,6 +29,8 @@ Andres Befeler, Jose Miguel Reyes, Nicolas Gonzalez, Hernan Chacon, Jad El Aawar
 
 **Chess:** check_requirements 3/3 pass. Final agent against the previous version: 57–23 over 80 games in the judge. Against demo_a: 20–0. Against demo_b: 30–0 (v4). Against the baseline (depth-2, material only): 40–0. The clock never fell below 0.40 s of the 5 s, with no incidents. A stress test with nearly empty clocks gave 0 errors over 2,703 moves.
 
+**Battleship:** check_requirements 3/3 pass. 40 games against each demo agent (seeds 1–40): 39–1 against demo_a and 40–0 against demo_b, every game won by destroying the whole fleet, no incidents. Against the student template: 60–0 (seeds 1–60). The clock never fell below 4.8 s of the 5 s.
+
 **Catan:** 1000 games per comparison on seeds never used in training (see "Baseline against improved version"): advanced vs baseline 71.7%, q_policy vs baseline 66.6%, q_policy vs advanced 45.5%. Practice game in Colab against demo_a: won 8–2, no incidents.
 
 ## Dependencies and known limitations
@@ -34,6 +38,8 @@ Andres Befeler, Jose Miguel Reyes, Nicolas Gonzalez, Hernan Chacon, Jad El Aawar
 **Road Trip:** roadtrip_agent.py imports only the standard library (heapq, random, time, math). See "Limits" in the Road Trip section.
 
 **Chess:** chess_agent.py imports only python-chess (board, move generation and rules) and the standard library (math, random, time). Stockfish was used only offline, for training labels and testing. See "Limits" in the Chess section.
+
+**Battleship:** battleship_agent.py imports only random from the standard library. See "Limits" in the Battleship section.
 
 **Catan:** catan_agent.py imports only random from the standard library. train_q.py and eval_q.py also use the tournament's games.catan.engine, offline only. See "Limits" in the Catan section.
 
@@ -317,6 +323,63 @@ Budget per move = (time remaining − 0.5 s reserve) / estimated moves left. Aft
 - Python with python-chess searches about 40,000 positions per second, so the depth is usually 5–7 plus quiescence. Stockfish searches about 100 times more, and still wins on an equal clock.
 - There is no endgame tablebase, and the opening book is off.
 - The tuning used only positions from Stockfish games, not from games against student-style bots.
+
+## Battleship
+
+### Problem formulation
+
+Battleship is a two-player game on a grid, where each side has a fleet of 5 ships (lengths 5, 4, 3, 3 and 2). The environment is partially observable: we never see the enemy fleet, only the result of our own shots (miss, hit or sunk) and of up to two noisy sonar scans. It is also stochastic, because an enemy ship can move one cell per turn until it takes its first hit. A miss therefore only proves the cell was empty at that moment, while a hit is permanent: a damaged ship can never move again. The first player to destroy the whole enemy fleet wins.
+
+The agent has three decisions: where to place its own fleet at the start, what to do each turn (shoot a cell or use sonar), and whether to move one of its own undamaged ships.
+
+### Algorithms
+
+| Part | What it does | Function |
+|---|---|---|
+| Consistent placements | Every position (top-left cell and orientation) of one ship that stays on the board, avoids blocked cells and covers the required cells | consistent_placements, cells_for_placement |
+| Fleet placement (CSP) | Each ship is a variable and its domain is all its placements. Backtracking picks the ship with the fewest remaining placements first (MRV), tries its placements in random order, and after each choice removes the placements of the other ships that would overlap it (forward checking) | choose_placement, forward_check_ships, placements_compatible |
+| Belief filter, prediction | Each enemy ship that is still afloat has a probability for every possible placement. On each enemy turn, an undamaged placement moves one cell with probability 0.04, spread evenly over the legal directions. Placements that cover a known hit stay where they are | predict_beliefs, predict_ship_belief |
+| Belief filter, update from shots | A miss sets to zero every placement that covers that cell. A hit keeps the placements that cover it, and scales the others by the probability that another ship explains the hit. A sunk removes the ship of that length that most likely covered the cell | update_shot, normalise_belief |
+| Sunk cells | Works out which hit cells certainly belong to a sunk ship, from its length and the hits around it, so they are no longer targeted | confirmed_sunk_cells |
+| Sonar (Bayes' rule) | The prior over the true count in the 3×3 region comes from combining every ship's belief. The posterior given the reading is P(count) × P(reading \| count), using the sensor model (correct with p, off by one otherwise, renormalised at the edges). Each ship's belief is then updated with the likelihood of its placements | sonar_posterior, update_sonar, sonar_counts, combine_counts |
+| Hunt mode | With no unfinished hit, shoot the undamaged cell where the ships' beliefs add up highest, i.e. the cell most likely to hold a ship | choose_attack |
+| Target mode | Around each hit not yet sunk: +1 for each neighbour, and +3 for the cells that extend a line of two adjacent hits. Ties are broken by the belief score | target_scores, choose_attack |
+| When to use sonar | Only after 8 shots, before turn 180, at least 24 turns after the last scan, when no cell is a strong shot (best ≤ 0.28), and on the 3×3 region with the most uncertainty (sum of p·(1−p) ≥ 0.65) | choose_sonar |
+| Own movement | With 50% chance each turn, move one of our undamaged ships in a random legal direction, so the rival's old misses stop being reliable | choose_movement |
+| Time safety | Below 0.5 s left, shoot a random cell that has not been hit; below 1.0 s, never use sonar | safe_attack, act |
+
+**Why a belief filter:** because ships can move, a simple "never shoot a cell twice" rule is wrong: a cell that was empty earlier may hold a ship now. The filter is the standard predict-then-update loop. The transition model spreads probability as ships may have moved, and each observation removes the placements it rules out. An old miss slowly loses its effect instead of blocking the cell for the rest of the game.
+
+### Baseline against improved version
+
+60 games per comparison, seeds 1–60, under the judge's real clock.
+
+| Matchup | Result |
+|---|---|
+| Final agent vs the student template | 60–0 |
+| Final agent vs the same agent without the belief filter (hunting by counting the placements that avoid known damage, and never re-shooting an old miss) | 38–21, 1 draw |
+| Final agent vs the same agent without moving its own ships | 46–14 |
+
+Against the course's example agents (40 games each, seeds 1–40):
+
+| Opponent | Wins | Losses | Average game length |
+|---|---|---|---|
+| demo_a | 39 | 1 | 104 turns |
+| demo_b | 40 | 0 | 84 turns |
+
+Every game ended with one fleet destroyed. The belief filter is the main improvement: without it, the agent wins only 21 of 60 games against the full version. Moving our own ships also helps clearly (46–14), because the rival's misses on our ships then stop being reliable.
+
+### Time and memory
+
+The clock is 5 seconds for the whole game. Each turn processes only the shots and scans that are new since the last turn, so the work per turn stays small. In 80 games against the demo agents, the agent always finished with at least 4.8 s of its 5 s left. As a safety net it switches to a random unhit cell below 0.5 s, and it stops using sonar below 1.0 s. The beliefs hold one probability per placement for each of at most 5 ships, a few hundred values each, far below the 2 GB limit.
+
+### Limits
+
+- Each ship's belief is kept separately, so the overlap between ships is only approximated. When the beliefs contradict the evidence, normalise_belief resets that ship from the certain sunk cells only, and a sonar reading the beliefs cannot explain is ignored.
+- The chance that an enemy ship moved (0.04 per turn) is fixed and does not adapt to how the rival actually plays.
+- The sonar thresholds and the 50% movement rate are hand-set and were not tuned against other teams.
+- Target mode scores neighbours and lines of hits, but does not use the full list of consistent placements for the ship being hit.
+- Placement only prevents overlaps, so our ships can touch, which can help the rival's target mode.
 
 ## Use of generative AI
 
